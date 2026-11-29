@@ -1,0 +1,10 @@
+[project]
+name = "irctc-chart-alert-bot"
+version = "1.0.0"
+description = "Automated Indian Railways (IRCTC) train chart preparation Telegram bot with smart priority polling"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+pythonpath = ["."]

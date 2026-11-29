@@ -1,0 +1,16 @@
+services:
+  irctc-chart-bot:
+    build: .
+    container_name: irctc-chart-alert-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - SQLITE_DB_PATH=/app/data/chart_alerts.db
+    volumes:
+      - ./data:/app/data
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
