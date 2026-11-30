@@ -13,6 +13,7 @@ from telegram import (
 )
 
 from app.config import (
+    GAPSEAT_VACANT_URL,
     LASTBERTH_URL,
     RAILRADAR_URL,
     TRAVELADDA_CHART_TIME_URL,
@@ -59,7 +60,7 @@ def main_inline_keyboard() -> InlineKeyboardMarkup:
                 ),
             ],
             [
-                InlineKeyboardButton(MENU_VACANT_SEAT, url=VACANT_SEAT_URL),
+                InlineKeyboardButton(MENU_VACANT_SEAT, callback_data="menu:vacant_seat"),
                 InlineKeyboardButton(
                     MENU_CHART_TIME_STATION, callback_data="menu:chart_time"
                 ),
@@ -159,9 +160,14 @@ def station_selection_keyboard(
 
 
 def vacant_seat_redirect_keyboard() -> InlineKeyboardMarkup:
-    """Menu 3 / Prepared Chart redirect button."""
+    """Menu 3 / Prepared Chart redirect buttons (Vacant Seat Finder & GapSeat)."""
     return InlineKeyboardMarkup(
-        [[InlineKeyboardButton(MENU_VACANT_SEAT, url=VACANT_SEAT_URL)]]
+        [
+            [
+                InlineKeyboardButton(MENU_VACANT_SEAT, url=VACANT_SEAT_URL),
+                InlineKeyboardButton("GapSeat", url=GAPSEAT_VACANT_URL),
+            ]
+        ]
     )
 
 
@@ -228,6 +234,52 @@ def add_to_alert_options_keyboard() -> InlineKeyboardMarkup:
     )
 
 
+def chart_date_selection_keyboard(
+    boarding_date: str,
+    tz_name: str = "Asia/Kolkata",
+    now: datetime | None = None,
+) -> InlineKeyboardMarkup:
+    """Quick button-based Chart Preparation Date picker (separate from boarding date)."""
+    from datetime import date
+
+    tz = ZoneInfo(tz_name)
+    today = (now.astimezone(tz) if now else datetime.now(tz)).date()
+    b_date = date.fromisoformat(boarding_date)
+    day_before = b_date - timedelta(days=1)
+
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                f"Day Before Boarding ({day_before.strftime('%d %b')})",
+                callback_data=f"cdate:{day_before.isoformat()}",
+            ),
+            InlineKeyboardButton(
+                f"Boarding Day ({b_date.strftime('%d %b')})",
+                callback_data=f"cdate:{b_date.isoformat()}",
+            ),
+        ]
+    ]
+
+    seen = {day_before, b_date}
+    quick_row: list[InlineKeyboardButton] = []
+    for offset, tag in ((-1, "Yesterday"), (0, "Today"), (1, "Tomorrow")):
+        d = today + timedelta(days=offset)
+        if d in seen:
+            continue
+        seen.add(d)
+        quick_row.append(
+            InlineKeyboardButton(
+                f"{tag} ({d.strftime('%d %b')})",
+                callback_data=f"cdate:{d.isoformat()}",
+            )
+        )
+    if quick_row:
+        rows.append(quick_row)
+
+    rows.append([InlineKeyboardButton("⬅️ Back", callback_data="alert:open")])
+    return InlineKeyboardMarkup(rows)
+
+
 def time_picker_keyboard() -> InlineKeyboardMarkup:
     """30-minute interval time-picker buttons (00:00 through 23:30, 48 slots in 4 columns)."""
     slots = [f"{hour:02d}:{minute:02d}" for hour in range(24) for minute in (0, 30)]
@@ -238,7 +290,7 @@ def time_picker_keyboard() -> InlineKeyboardMarkup:
             for slot in slots[idx : idx + 4]
         ]
         rows.append(row)
-    rows.append([InlineKeyboardButton("⬅️ Back", callback_data="alert:open")])
+    rows.append([InlineKeyboardButton("⬅️ Change Chart Date", callback_data="alert:pick_time")])
     return InlineKeyboardMarkup(rows)
 
 

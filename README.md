@@ -9,7 +9,7 @@ Automated Indian Railways (IRCTC) train reservation chart preparation monitor an
 - **5 Main Menu Buttons**:
   1. **Alerts** — 5-digit train lookup -> live route boarding stations -> button-based date selection (`Yesterday`, `Today`, `Tomorrow`, + upcoming dates) -> immediate IRCTC chart check -> `Vacant Seat` link if prepared, or `Add to Alert` (`Input Charting Time` in 30-min intervals reusing the selected date, `Find Chart Time & Station` via LastBerth & TravelAdda, or `Continue Without Time`).
   2. **Tracking Management** — View saved/active/paused trackers with inline **Pause**, **Resume**, and **Delete** controls.
-  3. **Vacant Seat** — Redirects to `https://www.trainticketdatecalculator.in/vacant-seat-finder`.
+  3. **Vacant Seat** — Redirects to `https://www.trainticketdatecalculator.in/vacant-seat-finder` and **GapSeat** (`https://gapseat.in/`).
   4. **Chart Time & Station** — Redirects to **LastBerth** (`https://lastberth.com`) and **TravelAdda** (`https://traveladda.in/rail/chart-time`).
   5. **Train Details** — Redirects to `https://railradar.in/`.
 - **Anti-Detect & Resilient IRCTC Polling**:

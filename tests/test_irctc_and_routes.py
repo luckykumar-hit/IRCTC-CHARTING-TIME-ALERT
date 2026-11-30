@@ -1,6 +1,6 @@
 """Unit tests for IRCTC payload parsing and eRail route parsing."""
 
-from app.irctc_client import parse_irctc_composition_response
+from app.irctc_client import parse_irctc_composition_response, parse_irctc_dev_response
 from app.route_service import parse_erail_route_stations, parse_erail_train_summary
 
 
@@ -75,3 +75,30 @@ def test_parse_erail_summary_and_route():
     assert stops[1].arrival == "19:43"
     assert stops[2].code == "NDLS"
     assert stops[2].day == 2
+
+
+def test_parse_irctc_dev_prepared_and_unprepared():
+    prepared_payload = {
+        "success": True,
+        "trainNumber": "12557",
+        "trainName": "SAPT KRANTI EXP",
+        "chartStatus": {
+            "isChartPrepared": True,
+            "firstChartTime": "2026-10-24 08:40:47",
+        },
+        "totalVacantBerths": 14,
+        "coaches": [{"coach": "A1", "class": "2A", "vacantBerths": 2}],
+    }
+    res = parse_irctc_dev_response("12557", "2026-10-24", "GKP", prepared_payload)
+    assert res.is_prepared is True
+    assert res.total_coaches == 1
+    assert res.total_vacant_berths == 14
+    assert res.chart_one_date == "2026-10-24 08:40:47"
+
+    unprepared_payload = {
+        "success": True,
+        "chartStatus": {"isChartPrepared": False},
+    }
+    res2 = parse_irctc_dev_response("12557", "2026-10-25", "GKP", unprepared_payload)
+    assert res2.is_prepared is False
+    assert res2.status_code == "NOT_PREPARED"

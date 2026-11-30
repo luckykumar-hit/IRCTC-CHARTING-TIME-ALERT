@@ -21,6 +21,6 @@ services:
       - key: POLL_INTERVAL_SECONDS
         value: "10"
       - key: PRIORITY_ALLOCATION_RATIO
-        value: "0.90"
+        value: "0.75"
       - key: SQLITE_DB_PATH
         value: /tmp/chart_alerts.db

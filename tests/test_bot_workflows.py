@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.config import (
+    GAPSEAT_VACANT_URL,
     LASTBERTH_URL,
     RAILRADAR_URL,
     TRAVELADDA_CHART_TIME_URL,
@@ -31,10 +32,21 @@ class FakeRouteService:
 class FakeIRCTCClient:
     def __init__(self, prepared: bool = False) -> None:
         self.prepared = prepared
+        self.interactive_calls: list[bool] = []
+        self.is_ui_priority_active = False
+
+    def mark_ui_activity(self, cooldown_seconds: float = 2.0) -> None:
+        pass
 
     async def check_chart_status(
-        self, train_no: str, journey_date: str, station_code: str
+        self,
+        train_no: str,
+        journey_date: str,
+        station_code: str,
+        *,
+        interactive: bool = False,
     ) -> ChartCheckResult:
+        self.interactive_calls.append(interactive)
         if self.prepared:
             return ChartCheckResult(
                 train_no=train_no,
@@ -125,7 +137,7 @@ async def test_menus_3_4_5_redirects(tmp_path):
     user = SimpleNamespace(id=555)
 
     for menu_text, expected_urls in [
-        ("Vacant Seat", [VACANT_SEAT_URL]),
+        ("Vacant Seat", [VACANT_SEAT_URL, GAPSEAT_VACANT_URL]),
         ("Chart Time & Station", [LASTBERTH_URL, TRAVELADDA_CHART_TIME_URL]),
         ("Train Details", [RAILRADAR_URL]),
     ]:
@@ -189,7 +201,7 @@ async def test_alert_workflow_prepared_chart_shows_vacant_seat_button(tmp_path):
     final_edit = m2.edits[-1]
     assert "Chart IS Prepared" in final_edit["text"]
     urls = [b.url for r in final_edit["reply_markup"].inline_keyboard for b in r]
-    assert urls == [VACANT_SEAT_URL]
+    assert urls == [VACANT_SEAT_URL, GAPSEAT_VACANT_URL]
     db.close()
 
 
@@ -266,10 +278,28 @@ async def test_alert_workflow_not_prepared_time_picker_and_worker_notification(t
     ]
     assert urls == [LASTBERTH_URL, TRAVELADDA_CHART_TIME_URL]
 
-    # Tap Input Charting Time -> shows 48 30-minute interval buttons without asking date again
+    # Tap Input Charting Time -> asks for Chart Preparation Date separately from boarding date
     await handle_callback_query(
         SimpleNamespace(
             callback_query=FakeCallbackQuery("alert:pick_time", m),
+            effective_chat=chat,
+            effective_user=user,
+        ),
+        ctx,
+    )
+    cdate_cbs = [
+        b.callback_data
+        for r in m.edits[-1]["reply_markup"].inline_keyboard
+        for b in r
+        if b.callback_data.startswith("cdate:")
+    ]
+    assert "cdate:2026-11-28" in cdate_cbs
+    assert "cdate:2026-11-29" in cdate_cbs
+
+    # Choose Day Before Boarding (2026-11-28) as Chart Preparation Date -> shows 48 time slots
+    await handle_callback_query(
+        SimpleNamespace(
+            callback_query=FakeCallbackQuery("cdate:2026-11-28", m),
             effective_chat=chat,
             effective_user=user,
         ),
@@ -283,10 +313,10 @@ async def test_alert_workflow_not_prepared_time_picker_and_worker_notification(t
     ]
     assert len(time_cbs) == 48
 
-    # Tap 13:00 -> saves tracker
+    # Tap 20:00 -> saves tracker with boarding date 2026-11-29 AND chart prep date 2026-11-28 20:00 IST
     await handle_callback_query(
         SimpleNamespace(
-            callback_query=FakeCallbackQuery("ctime:13:00", m),
+            callback_query=FakeCallbackQuery("ctime:20:00", m),
             effective_chat=chat,
             effective_user=user,
         ),
@@ -295,8 +325,9 @@ async def test_alert_workflow_not_prepared_time_picker_and_worker_notification(t
     active = db.list_active_trackers()
     assert len(active) == 1
     assert active[0].journey_date == "2026-11-29"
-    assert active[0].chart_time_label == "13:00"
+    assert active[0].chart_time_label == "2026-11-28 20:00"
     assert active[0].target_chart_at is not None
+    assert active[0].target_chart_at.strftime("%Y-%m-%d %H:%M") == "2026-11-28 20:00"
 
     # Menu 2: Tracking Management -> Pause -> Resume
     trk_msg = FakeMessage("Tracking Management")
@@ -345,7 +376,7 @@ async def test_alert_workflow_not_prepared_time_picker_and_worker_notification(t
         for b in r
         if b.url
     ]
-    assert btn_urls == [VACANT_SEAT_URL]
+    assert btn_urls == [VACANT_SEAT_URL, GAPSEAT_VACANT_URL]
     assert db.list_active_trackers() == []
     assert db.get_tracker(active[0].id).status == TrackerStatus.COMPLETED
     db.close()
@@ -401,4 +432,32 @@ async def test_continue_without_time_saves_unscheduled_tracker(tmp_path):
     assert len(active) == 1
     assert active[0].station_code == "ST"
     assert active[0].target_chart_at is None
+    assert deps.irctc_client.interactive_calls == [True]
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_background_worker_yields_to_interactive_ui(tmp_path):
+    from app.irctc_client import IRCTCChartClient
+
+    db = TrackerDatabase(tmp_path / "yield.db")
+    settings = Settings(telegram_bot_token="x", sqlite_db_path=tmp_path / "yield.db")
+    client = IRCTCChartClient(settings)
+    db.upsert_tracker(
+        chat_id=100,
+        user_id=100,
+        train_no="12951",
+        train_name="NDLS TEJAS RAJ",
+        journey_date="2026-11-30",
+        station_code="MMCT",
+        station_name="Mumbai Central",
+    )
+    worker = ChartPollingWorker(settings=settings, db=db, irctc_client=client)
+
+    async with client.interactive_priority():
+        assert client.is_ui_priority_active is True
+        did_poll = await worker.run_once()
+        assert did_poll is False
+
+    await client.close()
     db.close()

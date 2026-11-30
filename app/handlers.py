@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import re
@@ -11,6 +12,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from telegram import Update
+from telegram.error import BadRequest
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -32,6 +34,7 @@ from app.keyboards import (
     MENU_VACANT_SEAT,
     add_to_alert_entry_keyboard,
     add_to_alert_options_keyboard,
+    chart_date_selection_keyboard,
     chart_time_platforms_keyboard,
     date_selection_keyboard,
     main_reply_keyboard,
@@ -61,6 +64,31 @@ def _deps(context: ContextTypes.DEFAULT_TYPE) -> BotDependencies:
     return context.application.bot_data["deps"]
 
 
+def _signal_ui_priority(deps: BotDependencies, cooldown: float = 2.5) -> None:
+    marker = getattr(deps.irctc_client, "mark_ui_activity", None)
+    if callable(marker):
+        marker(cooldown)
+
+
+def _wake_worker(context: ContextTypes.DEFAULT_TYPE) -> None:
+    worker = context.application.bot_data.get("worker")
+    if worker is not None and hasattr(worker, "wake"):
+        worker.wake()
+
+
+async def _safe_edit(target: Any, text: str, **kwargs: Any) -> None:
+    """Edit message safely, ignoring Telegram 'Message is not modified' errors."""
+    try:
+        if hasattr(target, "edit_message_text"):
+            await target.edit_message_text(text=text, **kwargs)
+        else:
+            await target.edit_text(text, **kwargs)
+    except BadRequest as exc:
+        if "not modified" in str(exc).lower():
+            return
+        raise
+
+
 def _serialize_stations(stations: list[StationStop]) -> list[dict[str, Any]]:
     return [
         {
@@ -81,14 +109,16 @@ def _deserialize_stations(raw: list[dict[str, Any]]) -> list[StationStop]:
 
 
 def _format_tracker_summary(trackers: list[Tracker], tz_name: str) -> str:
+    tz = ZoneInfo(tz_name)
+    refreshed_str = datetime.now(tz).strftime("%H:%M:%S IST")
     if not trackers:
         return (
             "📋 <b>Tracking Management</b>\n\n"
             "You have no active or paused train trackers.\n"
-            "Tap <b>Alerts</b> to check a train and start tracking."
+            "Tap <b>Alerts</b> to check a train and start tracking.\n"
+            f"<i>Updated: {refreshed_str}</i>"
         )
 
-    tz = ZoneInfo(tz_name)
     lines = ["📋 <b>Tracking Management</b>", ""]
     for idx, trk in enumerate(trackers, start=1):
         badge = "🟢 ACTIVE" if trk.status == TrackerStatus.ACTIVE else "⏸ PAUSED"
@@ -110,6 +140,7 @@ def _format_tracker_summary(trackers: list[Tracker], tz_name: str) -> str:
                 f"   Last check: {html.escape(trk.last_status_message[:80])}"
             )
         lines.append("")
+    lines.append(f"<i>Updated: {refreshed_str}</i>")
     return "\n".join(lines).strip()
 
 
@@ -136,7 +167,7 @@ def _format_chart_check_message(
                 f"💺 <b>Coaches:</b> {result.total_coaches} | "
                 f"<b>Vacant Berths:</b> {result.total_vacant_berths}"
             )
-        details.append("\nTap <b>Vacant Seat</b> below to view vacant berths.")
+        details.append("\nChoose <b>Vacant Seat</b> or <b>GapSeat</b> below to view vacant berths.")
         return header + "\n".join(details)
 
     if result.status_code == "ERROR":
@@ -210,16 +241,17 @@ async def _show_tracking_management(
     chat = update.effective_chat
     if chat is None:
         return
+    _signal_ui_priority(deps, 2.0)
     context.user_data.pop("awaiting_train_no", None)
-    trackers = deps.db.list_user_trackers(chat.id, include_completed=False)
+    trackers = await asyncio.to_thread(
+        deps.db.list_user_trackers, chat.id, False
+    )
     text = _format_tracker_summary(trackers, deps.settings.app_timezone)
     markup = tracking_management_keyboard(trackers)
 
     cb_query = getattr(update, "callback_query", None)
     if edit_message and cb_query:
-        await cb_query.edit_message_text(
-            text=text, parse_mode="HTML", reply_markup=markup
-        )
+        await _safe_edit(cb_query, text, parse_mode="HTML", reply_markup=markup)
     elif cb_query and cb_query.message:
         await cb_query.message.reply_text(
             text=text, parse_mode="HTML", reply_markup=markup
@@ -230,13 +262,25 @@ async def _show_tracking_management(
         )
 
 
-async def _show_vacant_seat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def _show_vacant_seat(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, *, edit_message: bool = False
+) -> None:
     context.user_data.pop("awaiting_train_no", None)
-    if update.effective_message:
+    text = (
+        "💺 <b>Vacant Seat</b>\n\n"
+        "Choose a platform below to check vacant seats:"
+    )
+    markup = vacant_seat_redirect_keyboard()
+    cb_query = getattr(update, "callback_query", None)
+    if edit_message and cb_query:
+        await _safe_edit(cb_query, text, parse_mode="HTML", reply_markup=markup)
+    elif cb_query and cb_query.message:
+        await cb_query.message.reply_text(
+            text=text, parse_mode="HTML", reply_markup=markup
+        )
+    elif update.effective_message:
         await update.effective_message.reply_text(
-            "💺 <b>Vacant Seat</b>\n\nTap the button below to open the Vacant Seat Finder:",
-            parse_mode="HTML",
-            reply_markup=vacant_seat_redirect_keyboard(),
+            text=text, parse_mode="HTML", reply_markup=markup
         )
 
 
@@ -320,6 +364,7 @@ async def handle_text_message(
         return
 
     deps = _deps(context)
+    _signal_ui_priority(deps, 3.0)
     status_msg = await msg.reply_text(
         f"🔍 Fetching route &amp; stations for train <code>{text}</code>...",
         parse_mode="HTML",
@@ -369,7 +414,9 @@ async def _run_immediate_chart_check(
     station_code = draft["station_code"]
     station_name = draft["station_name"]
 
-    await query_message.edit_text(
+    _signal_ui_priority(deps, 5.0)
+    await _safe_edit(
+        query_message,
         f"🔄 Checking official IRCTC chart status...\n\n"
         f"🚆 <b>{html.escape(train_no)} — {html.escape(train_name)}</b>\n"
         f"📅 <b>Date:</b> <code>{html.escape(journey_date)}</code>\n"
@@ -377,11 +424,19 @@ async def _run_immediate_chart_check(
         parse_mode="HTML",
     )
 
-    result = await deps.irctc_client.check_chart_status(
-        train_no=train_no,
-        journey_date=journey_date,
-        station_code=station_code,
-    )
+    try:
+        result = await deps.irctc_client.check_chart_status(
+            train_no=train_no,
+            journey_date=journey_date,
+            station_code=station_code,
+            interactive=True,
+        )
+    except TypeError:
+        result = await deps.irctc_client.check_chart_status(
+            train_no=train_no,
+            journey_date=journey_date,
+            station_code=station_code,
+        )
 
     body = _format_chart_check_message(
         train_no=train_no,
@@ -393,13 +448,15 @@ async def _run_immediate_chart_check(
     )
 
     if result.is_prepared:
-        await query_message.edit_text(
+        await _safe_edit(
+            query_message,
             body,
             parse_mode="HTML",
             reply_markup=vacant_seat_redirect_keyboard(),
         )
     else:
-        await query_message.edit_text(
+        await _safe_edit(
+            query_message,
             body,
             parse_mode="HTML",
             reply_markup=add_to_alert_entry_keyboard(),
@@ -432,6 +489,9 @@ async def handle_callback_query(
     if data == "menu:tracking":
         await _show_tracking_management(update, context, edit_message=True)
         return
+    if data == "menu:vacant_seat":
+        await _show_vacant_seat(update, context, edit_message=True)
+        return
     if data == "menu:chart_time":
         await _show_chart_time_station(update, context, edit_message=True)
         return
@@ -439,6 +499,7 @@ async def handle_callback_query(
     if data == "flow:cancel":
         context.user_data.pop("awaiting_train_no", None)
         context.user_data.pop("draft", None)
+        _wake_worker(context)
         await query.edit_message_text("Cancelled. Use the menu buttons below anytime.")
         return
 
@@ -447,13 +508,19 @@ async def handle_callback_query(
         parts = data.split(":")
         if len(parts) != 3 or not parts[2].isdigit():
             return
+        _signal_ui_priority(deps, 2.5)
         action, tracker_id = parts[1], int(parts[2])
         if action == "pause":
-            deps.db.set_tracker_status(tracker_id, chat.id, TrackerStatus.PAUSED)
+            await asyncio.to_thread(
+                deps.db.set_tracker_status, tracker_id, chat.id, TrackerStatus.PAUSED
+            )
         elif action == "resume":
-            deps.db.set_tracker_status(tracker_id, chat.id, TrackerStatus.ACTIVE)
+            await asyncio.to_thread(
+                deps.db.set_tracker_status, tracker_id, chat.id, TrackerStatus.ACTIVE
+            )
+            _wake_worker(context)
         elif action == "delete":
-            deps.db.delete_tracker(tracker_id, chat.id)
+            await asyncio.to_thread(deps.db.delete_tracker, tracker_id, chat.id)
         await _show_tracking_management(update, context, edit_message=True)
         return
 
@@ -528,13 +595,34 @@ async def handle_callback_query(
         return
 
     if data == "alert:pick_time":
+        journey_date = draft.get("journey_date")
+        if not journey_date:
+            return
+        await query.edit_message_text(
+            f"📅 <b>Select Chart Preparation Date</b>\n\n"
+            f"🚆 <b>{html.escape(draft['train_no'])}</b> | "
+            f"📍 <code>{html.escape(draft['station_code'])}</code>\n"
+            f"🗓 <b>Boarding Date:</b> <code>{html.escape(journey_date)}</code>\n\n"
+            "Chart preparation can be on a different date from boarding "
+            "(for example, the evening before an early-morning train). "
+            "Tap your expected <b>Chart Preparation Date</b>:",
+            parse_mode="HTML",
+            reply_markup=chart_date_selection_keyboard(
+                journey_date, deps.settings.app_timezone
+            ),
+        )
+        return
+
+    if data.startswith("cdate:"):
+        chart_date = data.split(":", 1)[1]
+        draft["chart_date"] = chart_date
         await query.edit_message_text(
             f"⏰ <b>Select Expected Charting Time</b>\n\n"
             f"🚆 <b>{html.escape(draft['train_no'])}</b> | "
-            f"📅 <code>{html.escape(draft['journey_date'])}</code> | "
-            f"📍 <code>{html.escape(draft['station_code'])}</code>\n\n"
-            "Tap a time slot below (30-minute intervals, IST). "
-            "Your selected journey date will be reused automatically:",
+            f"📍 <code>{html.escape(draft['station_code'])}</code>\n"
+            f"🗓 <b>Boarding Date:</b> <code>{html.escape(draft['journey_date'])}</code>\n"
+            f"📅 <b>Chart Date:</b> <code>{html.escape(chart_date)}</code>\n\n"
+            "Tap a time slot below (30-minute intervals, IST):",
             parse_mode="HTML",
             reply_markup=time_picker_keyboard(),
         )
@@ -556,15 +644,17 @@ async def handle_callback_query(
     if data.startswith("ctime:"):
         hhmm = data.split(":", 1)[1]
         journey_date = draft.get("journey_date")
+        chart_date = draft.get("chart_date") or journey_date
         station_code = draft.get("station_code")
-        if not journey_date or not station_code:
+        if not journey_date or not chart_date or not station_code:
             return
         tz = ZoneInfo(deps.settings.app_timezone)
         target_local = datetime.strptime(
-            f"{journey_date} {hhmm}", "%Y-%m-%d %H:%M"
+            f"{chart_date} {hhmm}", "%Y-%m-%d %H:%M"
         ).replace(tzinfo=tz)
 
-        tracker = deps.db.upsert_tracker(
+        tracker = await asyncio.to_thread(
+            deps.db.upsert_tracker,
             chat_id=chat.id,
             user_id=user.id,
             train_no=draft["train_no"],
@@ -573,15 +663,17 @@ async def handle_callback_query(
             station_code=station_code,
             station_name=draft["station_name"] or station_code,
             target_chart_at=target_local,
-            chart_time_label=hhmm,
+            chart_time_label=f"{chart_date} {hhmm}",
         )
         context.user_data.pop("draft", None)
-        await query.edit_message_text(
+        _wake_worker(context)
+        await _safe_edit(
+            query,
             f"✅ <b>Priority Alert Saved!</b>\n\n"
             f"🚆 <b>Train:</b> <code>{html.escape(tracker.train_no)}</code> — {html.escape(tracker.train_name)}\n"
-            f"📅 <b>Date:</b> <code>{html.escape(tracker.journey_date)}</code>\n"
+            f"🗓 <b>Boarding Date:</b> <code>{html.escape(tracker.journey_date)}</code>\n"
             f"📍 <b>Station:</b> {html.escape(tracker.station_name)} (<code>{html.escape(tracker.station_code)}</code>)\n"
-            f"⏰ <b>Target Chart Time:</b> <code>{html.escape(journey_date)} {html.escape(hhmm)} IST</code>\n\n"
+            f"⏰ <b>Target Chart Prep:</b> <code>{html.escape(chart_date)} {html.escape(hhmm)} IST</code>\n\n"
             "You will receive an instant notification as soon as the chart is prepared.",
             parse_mode="HTML",
         )
@@ -592,7 +684,8 @@ async def handle_callback_query(
         station_code = draft.get("station_code")
         if not journey_date or not station_code:
             return
-        tracker = deps.db.upsert_tracker(
+        tracker = await asyncio.to_thread(
+            deps.db.upsert_tracker,
             chat_id=chat.id,
             user_id=user.id,
             train_no=draft["train_no"],
@@ -604,6 +697,7 @@ async def handle_callback_query(
             chart_time_label=None,
         )
         context.user_data.pop("draft", None)
+        _wake_worker(context)
         await query.edit_message_text(
             f"✅ <b>Alert Saved!</b>\n\n"
             f"🚆 <b>Train:</b> <code>{html.escape(tracker.train_no)}</code> — {html.escape(tracker.train_name)}\n"

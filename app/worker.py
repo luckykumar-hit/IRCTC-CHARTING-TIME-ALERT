@@ -45,7 +45,7 @@ def format_chart_prepared_notification(
     lines.extend(
         [
             "",
-            "Tap <b>Vacant Seat</b> below to inspect available seats.",
+            "Choose <b>Vacant Seat</b> or <b>GapSeat</b> below to inspect available seats.",
         ]
     )
     return "\n".join(lines)
@@ -72,11 +72,17 @@ class ChartPollingWorker:
             priority_ratio=settings.priority_allocation_ratio
         )
         self._stop_event = asyncio.Event()
+        self._wake_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+
+    def wake(self) -> None:
+        """Wake the polling loop immediately when a tracker is added or resumed."""
+        self._wake_event.set()
 
     def start(self) -> None:
         if self._task is None or self._task.done():
             self._stop_event.clear()
+            self._wake_event.clear()
             self._task = asyncio.create_task(self._run_loop(), name="irctc-chart-poller")
 
     async def stop(self) -> None:
@@ -105,11 +111,15 @@ class ChartPollingWorker:
         )
 
     async def run_once(self, now: datetime | None = None) -> bool:
-        """Execute a single priority-scheduled poll cycle. Returns True if a tracker was polled."""
+        """Execute a single priority-scheduled poll cycle, yielding whenever UI is active."""
+        if getattr(self.irctc_client, "is_ui_priority_active", False):
+            logger.debug("Yielding background poll cycle to interactive UI request.")
+            return False
+
         if now is None:
             now = datetime.now(timezone.utc)
 
-        active = self.db.list_active_trackers()
+        active = await asyncio.to_thread(self.db.list_active_trackers)
         pick = self.scheduler.select_next(active, now=now)
         if pick is None:
             return False
@@ -138,7 +148,8 @@ class ChartPollingWorker:
                     "Failed to send Telegram alert for tracker #%d: %s", tracker.id, exc
                 )
                 retry_at = now + timedelta(seconds=self.settings.backoff_base_seconds)
-                self.db.record_poll_outcome(
+                await asyncio.to_thread(
+                    self.db.record_poll_outcome,
                     tracker.id,
                     checked_at=now,
                     status_message=f"Alert delivery failed: {exc}",
@@ -147,7 +158,8 @@ class ChartPollingWorker:
                 )
                 return True
 
-            self.db.mark_completed(
+            await asyncio.to_thread(
+                self.db.mark_completed,
                 tracker.id,
                 message=f"Chart prepared ({result.chart_one_date or 'confirmed'})",
             )
@@ -160,7 +172,8 @@ class ChartPollingWorker:
                 self.settings.backoff_max_seconds,
                 self.settings.backoff_base_seconds * (2**exponent),
             )
-            self.db.record_poll_outcome(
+            await asyncio.to_thread(
+                self.db.record_poll_outcome,
                 tracker.id,
                 checked_at=now,
                 status_message=result.message,
@@ -169,13 +182,33 @@ class ChartPollingWorker:
             )
             return True
 
-        self.db.record_poll_outcome(
+        await asyncio.to_thread(
+            self.db.record_poll_outcome,
             tracker.id,
             checked_at=now,
             status_message=result.message,
             is_error=False,
         )
         return True
+
+    async def _sleep_until_next_cycle(self, delay: float) -> None:
+        """Wait for `delay` seconds unless stopped or woken early by a new tracker."""
+        stop_waiter = asyncio.create_task(self._stop_event.wait())
+        wake_waiter = asyncio.create_task(self._wake_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {stop_waiter, wake_waiter},
+                timeout=delay,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            if wake_waiter in done:
+                self._wake_event.clear()
+        except asyncio.CancelledError:
+            stop_waiter.cancel()
+            wake_waiter.cancel()
+            raise
 
     async def _run_loop(self) -> None:
         logger.info(
@@ -184,18 +217,21 @@ class ChartPollingWorker:
             self.settings.priority_allocation_ratio,
         )
         while not self._stop_event.is_set():
+            did_poll = False
             try:
-                await self.run_once()
+                did_poll = await self.run_once()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.exception("Unexpected error in polling worker loop: %s", exc)
 
-            try:
-                await asyncio.wait_for(
-                    self._stop_event.wait(),
-                    timeout=self.settings.poll_interval_seconds,
-                )
-            except asyncio.TimeoutError:
-                continue
+            if did_poll:
+                sleep_for = self.settings.poll_interval_seconds
+            elif getattr(self.irctc_client, "is_ui_priority_active", False):
+                sleep_for = 2.0
+            else:
+                # Idle power-saving sleep when zero active trackers are queued
+                sleep_for = max(60.0, self.settings.poll_interval_seconds)
+
+            await self._sleep_until_next_cycle(sleep_for)
         logger.info("IRCTC polling worker stopped.")

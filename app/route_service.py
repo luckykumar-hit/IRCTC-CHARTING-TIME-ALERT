@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from typing import Any
@@ -101,7 +102,9 @@ class RouteLookupService:
             return None
 
         if self.db is not None:
-            cached = self.db.get_cached_route(clean_no, max_age_hours=24)
+            cached = await asyncio.to_thread(
+                self.db.get_cached_route, clean_no, 24
+            )
             if cached and cached.stations:
                 return cached
 
@@ -112,7 +115,7 @@ class RouteLookupService:
             route = await self._fetch_from_railradar_web(clean_no)
 
         if route is not None and route.stations and self.db is not None:
-            self.db.save_cached_route(route)
+            await asyncio.to_thread(self.db.save_cached_route, route)
         return route
 
     async def _fetch_from_erail(self, train_no: str) -> TrainRoute | None:

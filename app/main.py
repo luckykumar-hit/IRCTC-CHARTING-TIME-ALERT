@@ -96,6 +96,7 @@ def build_application(settings: Settings) -> tuple[Application, TrackerDatabase,
     application = (
         Application.builder()
         .token(settings.telegram_bot_token)
+        .concurrent_updates(True)
         .post_init(_post_init)
         .post_shutdown(_post_shutdown)
         .build()
@@ -107,6 +108,7 @@ def build_application(settings: Settings) -> tuple[Application, TrackerDatabase,
         irctc_client=irctc_client,
         bot=application.bot,
     )
+    application.bot_data["worker"] = worker
 
     register_handlers(application, deps)
     return application, db, worker

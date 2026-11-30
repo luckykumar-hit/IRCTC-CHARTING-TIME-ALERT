@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 
 # Exact external redirect URLs required by workflow specifications
 VACANT_SEAT_URL = "https://www.trainticketdatecalculator.in/vacant-seat-finder"
+GAPSEAT_VACANT_URL = "https://gapseat.in/"
 LASTBERTH_URL = "https://lastberth.com"
 TRAVELADDA_CHART_TIME_URL = "https://traveladda.in/rail/chart-time"
 RAILRADAR_URL = "https://railradar.in/"
@@ -30,7 +31,7 @@ class Settings:
     app_timezone: str = "Asia/Kolkata"
 
     poll_interval_seconds: float = 10.0
-    priority_allocation_ratio: float = 0.90
+    priority_allocation_ratio: float = 0.75
     http_timeout_seconds: float = 15.0
     max_retries: int = 2
     backoff_base_seconds: float = 5.0
@@ -55,7 +56,7 @@ class Settings:
         poll_interval = float(os.getenv("POLL_INTERVAL_SECONDS", "10"))
         poll_interval = max(3.0, poll_interval)
 
-        priority_ratio = float(os.getenv("PRIORITY_ALLOCATION_RATIO", "0.90"))
+        priority_ratio = float(os.getenv("PRIORITY_ALLOCATION_RATIO", "0.75"))
         priority_ratio = min(0.99, max(0.50, priority_ratio))
 
         return cls(

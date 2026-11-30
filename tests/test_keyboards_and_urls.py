@@ -4,6 +4,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from app.config import (
+    GAPSEAT_VACANT_URL,
     LASTBERTH_URL,
     RAILRADAR_URL,
     TRAVELADDA_CHART_TIME_URL,
@@ -13,6 +14,7 @@ from app.keyboards import (
     MAIN_MENU_LABELS,
     add_to_alert_entry_keyboard,
     add_to_alert_options_keyboard,
+    chart_date_selection_keyboard,
     chart_time_platforms_keyboard,
     date_selection_keyboard,
     main_inline_keyboard,
@@ -53,10 +55,12 @@ def test_five_main_menu_labels_exact_and_no_direct_word():
 
 def test_exact_redirect_urls():
     vacant_btns = _flatten_inline_buttons(vacant_seat_redirect_keyboard())
-    assert len(vacant_btns) == 1
-    assert vacant_btns[0].text == "Vacant Seat"
-    assert vacant_btns[0].url == "https://www.trainticketdatecalculator.in/vacant-seat-finder"
+    assert [(b.text, b.url) for b in vacant_btns] == [
+        ("Vacant Seat", "https://www.trainticketdatecalculator.in/vacant-seat-finder"),
+        ("GapSeat", "https://gapseat.in/"),
+    ]
     assert vacant_btns[0].url == VACANT_SEAT_URL
+    assert vacant_btns[1].url == GAPSEAT_VACANT_URL
 
     chart_btns = _flatten_inline_buttons(chart_time_platforms_keyboard())
     assert [(b.text, b.url) for b in chart_btns] == [
@@ -126,6 +130,14 @@ def test_add_to_alert_and_30_min_time_picker():
     assert time_btns[0].text == "00:00"
     assert time_btns[1].text == "00:30"
     assert time_btns[-1].text == "23:30"
+
+    fixed_now = datetime(2026, 11, 29, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+    cd = _flatten_inline_buttons(
+        chart_date_selection_keyboard("2026-12-01", "Asia/Kolkata", now=fixed_now)
+    )
+    cdate_cbs = [b.callback_data for b in cd if b.callback_data.startswith("cdate:")]
+    assert "cdate:2026-11-30" in cdate_cbs
+    assert "cdate:2026-12-01" in cdate_cbs
 
 
 def test_tracking_management_buttons():

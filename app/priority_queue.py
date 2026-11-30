@@ -1,4 +1,4 @@
-"""Smart priority queue allocating ~90% of polling slots to trains closest to charting time."""
+"""Smart priority queue with Smooth Weighted Round-Robin across multiple priority trackers."""
 
 from __future__ import annotations
 
@@ -32,12 +32,23 @@ def tracker_distance_seconds(tracker: Tracker, now: datetime) -> float:
     return abs((target_utc - now_utc).total_seconds())
 
 
-class PriorityScheduler:
-    """Allocates ~90% of polling cycles to scheduled trains closest to charting time."""
+def priority_urgency_weight(tracker: Tracker, now: datetime) -> int:
+    """Assign urgency weight based on closeness to the tracker's chart preparation timestamp."""
+    dist = tracker_distance_seconds(tracker, now)
+    if dist <= 1800.0:  # within ±30 minutes of expected chart time
+        return 4
+    if dist <= 7200.0:  # within ±2 hours
+        return 2
+    return 1
 
-    def __init__(self, priority_ratio: float = 0.90) -> None:
+
+class PriorityScheduler:
+    """Allocates priority_ratio (~75%) to scheduled trackers using Smooth Weighted Round-Robin."""
+
+    def __init__(self, priority_ratio: float = 0.75) -> None:
         self.priority_ratio = min(0.99, max(0.50, priority_ratio))
         self._background_credit = 0.0
+        self._swrr_credits: dict[int, int] = {}
 
     @staticmethod
     def is_eligible(tracker: Tracker, now: datetime) -> bool:
@@ -51,10 +62,38 @@ class PriorityScheduler:
             return (0.0, tracker.id)
         return (_ensure_utc(tracker.last_checked_at).timestamp(), tracker.id)
 
+    def _pick_smooth_weighted_priority(
+        self, scheduled: list[Tracker], now: datetime
+    ) -> Tracker:
+        """Nginx-style Smooth Weighted Round-Robin across multiple priority trackers."""
+        active_ids = {t.id for t in scheduled}
+        # Prune completed/paused/deleted trackers from credit map
+        for stale_id in [tid for tid in self._swrr_credits if tid not in active_ids]:
+            del self._swrr_credits[stale_id]
+
+        weights = {t.id: priority_urgency_weight(t, now) for t in scheduled}
+        total_weight = sum(weights.values())
+
+        for t in scheduled:
+            self._swrr_credits[t.id] = self._swrr_credits.get(t.id, 0) + weights[t.id]
+
+        # Break ties by closeness to charting time, then oldest checked
+        chosen = max(
+            scheduled,
+            key=lambda t: (
+                self._swrr_credits[t.id],
+                -tracker_distance_seconds(t, now),
+                -self._oldest_checked_key(t)[0],
+                -t.id,
+            ),
+        )
+        self._swrr_credits[chosen.id] -= total_weight
+        return chosen
+
     def select_next(
         self, trackers: list[Tracker], now: datetime | None = None
     ) -> ScheduledPick | None:
-        """Select the next eligible tracker according to the ~90% priority allocation rule."""
+        """Select the next eligible tracker balancing priority urgency and background polling."""
         if now is None:
             now = datetime.now(timezone.utc)
 
@@ -64,60 +103,33 @@ class PriorityScheduler:
 
         scheduled = [t for t in eligible if t.target_chart_at is not None]
         unscheduled = [t for t in eligible if t.target_chart_at is None]
-
-        # Order scheduled trackers by closeness to target charting time, then oldest checked
-        scheduled.sort(
-            key=lambda t: (
-                tracker_distance_seconds(t, now),
-                self._oldest_checked_key(t),
-            )
-        )
         unscheduled.sort(key=self._oldest_checked_key)
 
-        # If only unscheduled trackers exist, round-robin among them
         if not scheduled:
             chosen = unscheduled[0]
-            return ScheduledPick(tracker=chosen, slot_type="background", distance_seconds=None)
+            return ScheduledPick(
+                tracker=chosen, slot_type="background", distance_seconds=None
+            )
 
-        # If only one scheduled tracker exists and no unscheduled trackers, always poll it
-        if len(scheduled) == 1 and not unscheduled:
-            chosen = scheduled[0]
+        if not unscheduled:
+            chosen = self._pick_smooth_weighted_priority(scheduled, now)
             return ScheduledPick(
                 tracker=chosen,
                 slot_type="priority",
                 distance_seconds=tracker_distance_seconds(chosen, now),
             )
 
-        # Fractional accumulator guarantees exact priority_ratio (default 90%) vs 10% background
+        # Both scheduled priority trackers and unscheduled trackers exist:
+        # allocate `priority_ratio` (default 75%) to Priority Pool and `1 - priority_ratio` (25%) to Background Pool.
         self._background_credit += 1.0 - self.priority_ratio
-        use_background = self._background_credit >= 1.0 - 1e-9
-
-        if use_background:
+        if self._background_credit >= 1.0 - 1e-9:
             self._background_credit -= 1.0
-            if unscheduled:
-                chosen = unscheduled[0]
-                return ScheduledPick(
-                    tracker=chosen, slot_type="background", distance_seconds=None
-                )
-            # No unscheduled trackers, so give the 10% background slot to distant scheduled trackers
-            distant = sorted(scheduled[1:], key=self._oldest_checked_key)
-            chosen = distant[0] if distant else scheduled[0]
+            chosen = unscheduled[0]
             return ScheduledPick(
-                tracker=chosen,
-                slot_type="background",
-                distance_seconds=tracker_distance_seconds(chosen, now),
+                tracker=chosen, slot_type="background", distance_seconds=None
             )
 
-        # Priority slot (90%): pick from top-priority scheduled tier.
-        # If multiple trains share the closest ~5-minute window, rotate by oldest check.
-        closest_dist = tracker_distance_seconds(scheduled[0], now)
-        near_tier = [
-            t
-            for t in scheduled
-            if abs(tracker_distance_seconds(t, now) - closest_dist) <= 300.0
-        ]
-        near_tier.sort(key=self._oldest_checked_key)
-        chosen = near_tier[0]
+        chosen = self._pick_smooth_weighted_priority(scheduled, now)
         return ScheduledPick(
             tracker=chosen,
             slot_type="priority",
