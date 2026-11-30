@@ -10,11 +10,7 @@ from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
 import httpx
-
-try:
-    from curl_cffi import requests as cffi_requests
-except ImportError:  # pragma: no cover - fallback when curl_cffi is not installed
-    cffi_requests = None
+from curl_cffi import requests as cffi_requests
 
 from app.config import Settings
 from app.models import ChartCheckResult
@@ -191,7 +187,7 @@ class _SessionLane:
 
     def __init__(self, settings: Settings, profile_offset: int = 0) -> None:
         self.settings = settings
-        self.session: Any = None
+        self.session: cffi_requests.AsyncSession | None = None
         self.lock = asyncio.Lock()
         self.warmed_at: float = 0.0
         self.profile_idx = profile_offset
@@ -210,10 +206,7 @@ class _SessionLane:
     async def reset(self) -> None:
         if self.session is not None:
             try:
-                if hasattr(self.session, "aclose"):
-                    await self.session.aclose()
-                else:
-                    await self.session.close()
+                await self.session.close()
             except Exception:
                 pass
             self.session = None
@@ -222,24 +215,16 @@ class _SessionLane:
 
     async def ensure_session(
         self, charts_home_url: str, *, force_warmup: bool = False, timeout: float
-    ) -> Any:
+    ) -> cffi_requests.AsyncSession:
         async with self.lock:
             now = time.monotonic()
             if self.session is None:
                 proxy = self._next_proxy()
-                if cffi_requests is not None:
-                    proxies = {"http": proxy, "https": proxy} if proxy else None
-                    self.session = cffi_requests.AsyncSession(
-                        impersonate=self._current_profile(),
-                        proxies=proxies,
-                    )
-                else:
-                    self.session = httpx.AsyncClient(
-                        proxy=proxy,
-                        timeout=httpx.Timeout(timeout),
-                        headers={"User-Agent": random.choice(_USER_AGENTS)},
-                        follow_redirects=True,
-                    )
+                proxies = {"http": proxy, "https": proxy} if proxy else None
+                self.session = cffi_requests.AsyncSession(
+                    impersonate=self._current_profile(),
+                    proxies=proxies,
+                )
                 self.warmed_at = 0.0
 
             stale = (now - self.warmed_at) > self.settings.session_warmup_ttl_seconds
