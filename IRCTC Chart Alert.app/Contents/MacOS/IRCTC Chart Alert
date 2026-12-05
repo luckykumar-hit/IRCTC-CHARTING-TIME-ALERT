@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP_CONTENTS_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+APP_BUNDLE_DIR="$(cd "$APP_CONTENTS_DIR/.." && pwd)"
+APP_PARENT_DIR="$(cd "$APP_BUNDLE_DIR/.." && pwd)"
+BUNDLED_PATH_FILE="$APP_CONTENTS_DIR/Resources/repo_path.txt"
+USER_CONFIG_FILE="$HOME/.config/irctc-chart-alert/repo_path"
+
+is_valid_repo() {
+  local dir="${1:-}"
+  [ -n "$dir" ] && [ -f "$dir/Start IRCTC Bot.command" ]
+}
+
+save_repo_path() {
+  local dir="$1"
+  mkdir -p "$(dirname "$USER_CONFIG_FILE")"
+  printf '%s\n' "$dir" > "$USER_CONFIG_FILE"
+}
+
+REPO_DIR=""
+
+if is_valid_repo "$APP_PARENT_DIR"; then
+  REPO_DIR="$APP_PARENT_DIR"
+  save_repo_path "$REPO_DIR"
+elif [ -f "$BUNDLED_PATH_FILE" ]; then
+  CANDIDATE="$(tr -d '\r\n' < "$BUNDLED_PATH_FILE" || true)"
+  if is_valid_repo "$CANDIDATE"; then
+    REPO_DIR="$CANDIDATE"
+  fi
+fi
+
+if [ -z "$REPO_DIR" ] && [ -f "$USER_CONFIG_FILE" ]; then
+  CANDIDATE="$(tr -d '\r\n' < "$USER_CONFIG_FILE" || true)"
+  if is_valid_repo "$CANDIDATE"; then
+    REPO_DIR="$CANDIDATE"
+  fi
+fi
+
+if [ -z "$REPO_DIR" ]; then
+  CHOSEN="$(osascript -e 'try
+    POSIX path of (choose folder with prompt "Select your IRCTC-CHARTING-TIME-ALERT folder:")
+  on error
+    return ""
+  end try' 2>/dev/null || true)"
+  CHOSEN="${CHOSEN%/}"
+  if is_valid_repo "$CHOSEN"; then
+    REPO_DIR="$CHOSEN"
+    save_repo_path "$REPO_DIR"
+  else
+    osascript -e 'display dialog "Could not find Start IRCTC Bot.command in the selected folder.\n\nPlease open the IRCTC-CHARTING-TIME-ALERT repository folder and double-click \"Install Mac App.command\" once." buttons {"OK"} default button 1 with title "IRCTC Chart Alert" with icon caution' >/dev/null 2>&1 || true
+    exit 1
+  fi
+fi
+
+chmod +x "$REPO_DIR/Start IRCTC Bot.command" 2>/dev/null || true
+exec open -a Terminal "$REPO_DIR/Start IRCTC Bot.command"
