@@ -25,9 +25,6 @@ xattr -dr com.apple.quarantine "$REPO_DIR" 2>/dev/null || true
 chmod +x \
   "$REPO_DIR/Start IRCTC Bot.command" \
   "$REPO_DIR/Install Mac App.command" \
-  "$REPO_DIR/start.sh" \
-  "$REPO_DIR/status.sh" \
-  "$REPO_DIR/stop.sh" \
   "$SOURCE_APP/Contents/MacOS/IRCTC Chart Alert" 2>/dev/null || true
 
 # Remember this repository location for the launcher
