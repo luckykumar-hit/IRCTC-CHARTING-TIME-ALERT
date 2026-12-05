@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 from typing import Any
@@ -86,6 +87,96 @@ def parse_erail_route_stations(raw_text: str) -> list[StationStop]:
             )
         )
     return stations
+
+
+def _clean_railradar_time(raw: Any) -> str:
+    if not raw or not isinstance(raw, str):
+        return "--"
+    val = raw.strip()
+    return val if val else "--"
+
+
+def parse_railradar_route_html(train_no: str, html: str) -> TrainRoute | None:
+    """Parse RailRadar train-status HTML (Next.js RSC JSON array or legacy payload)."""
+    if not html:
+        return None
+
+    unescaped = html.replace('\\"', '"')
+    name_match = re.search(r'"trainName":"([^"]+)"', unescaped)
+    train_name = name_match.group(1).strip() if name_match else f"Train {train_no}"
+
+    # Current RailRadar Next.js RSC format embeds an array starting with [{"sequence":1,"station":{...
+    marker = '[{"sequence":1,"station":'
+    idx = unescaped.find(marker)
+    if idx != -1:
+        try:
+            raw_list, _ = json.JSONDecoder().raw_decode(unescaped, idx)
+            if isinstance(raw_list, list):
+                halt_items = [
+                    item
+                    for item in raw_list
+                    if isinstance(item, dict) and item.get("isHalt", True)
+                ]
+                source_items = halt_items or [
+                    item for item in raw_list if isinstance(item, dict)
+                ]
+                stations: list[StationStop] = []
+                for seq, item in enumerate(source_items, start=1):
+                    stn = item.get("station") or {}
+                    code = str(stn.get("code") or "").strip().upper()
+                    name = str(stn.get("name") or code).strip()
+                    if not code:
+                        continue
+                    day_val = item.get("departureDay") or item.get("arrivalDay") or 1
+                    halt_val = item.get("haltMinutes") or 0
+                    stations.append(
+                        StationStop(
+                            sequence=seq,
+                            code=code,
+                            name=name,
+                            arrival=_clean_railradar_time(item.get("arrival")),
+                            departure=_clean_railradar_time(item.get("departure")),
+                            day=int(day_val) if str(day_val).isdigit() else 1,
+                            halt_minutes=int(halt_val) if str(halt_val).isdigit() else 0,
+                        )
+                    )
+                if stations:
+                    return TrainRoute(
+                        train_no=train_no,
+                        train_name=train_name,
+                        source_code=stations[0].code,
+                        source_name=stations[0].name,
+                        destination_code=stations[-1].code,
+                        destination_name=stations[-1].name,
+                        stations=stations,
+                        provider="railradar",
+                    )
+        except (ValueError, TypeError):
+            pass
+
+    # Legacy fallback for older "stationCode" / "stationName" payloads
+    pattern = re.compile(
+        r'"stationCode":"([A-Z0-9]{1,6})","stationName":"([^"]+)"'
+    )
+    seen: set[str] = set()
+    legacy_stations: list[StationStop] = []
+    for seq, (code, name) in enumerate(pattern.findall(unescaped), start=1):
+        if code in seen:
+            continue
+        seen.add(code)
+        legacy_stations.append(StationStop(sequence=seq, code=code, name=name))
+    if not legacy_stations:
+        return None
+    return TrainRoute(
+        train_no=train_no,
+        train_name=train_name,
+        source_code=legacy_stations[0].code,
+        source_name=legacy_stations[0].name,
+        destination_code=legacy_stations[-1].code,
+        destination_name=legacy_stations[-1].name,
+        stations=legacy_stations,
+        provider="railradar",
+    )
 
 
 class RouteLookupService:
@@ -214,7 +305,7 @@ class RouteLookupService:
             return None
 
     async def _fetch_from_railradar_web(self, train_no: str) -> TrainRoute | None:
-        """Fallback parser inspecting RailRadar public JSON-LD / Next.js page payload."""
+        """Fallback parser inspecting RailRadar public Next.js page payload."""
         timeout = httpx.Timeout(self.settings.http_timeout_seconds)
         try:
             async with httpx.AsyncClient(
@@ -223,32 +314,7 @@ class RouteLookupService:
                 resp = await client.get(f"https://railradar.in/train-status/{train_no}")
                 if resp.status_code != 200:
                     return None
-                html = resp.text
-                # Extract stationCode + stationName pairs embedded in Next.js RSC payload
-                pattern = re.compile(
-                    r'"stationCode":"([A-Z0-9]{1,6})","stationName":"([^"]+)"'
-                )
-                seen: set[str] = set()
-                stations: list[StationStop] = []
-                for idx, (code, name) in enumerate(pattern.findall(html), start=1):
-                    if code in seen:
-                        continue
-                    seen.add(code)
-                    stations.append(StationStop(sequence=idx, code=code, name=name))
-                if not stations:
-                    return None
-                name_match = re.search(r'"trainName":"([^"]+)"', html)
-                train_name = name_match.group(1) if name_match else f"Train {train_no}"
-                return TrainRoute(
-                    train_no=train_no,
-                    train_name=train_name,
-                    source_code=stations[0].code,
-                    source_name=stations[0].name,
-                    destination_code=stations[-1].code,
-                    destination_name=stations[-1].name,
-                    stations=stations,
-                    provider="railradar",
-                )
+                return parse_railradar_route_html(train_no, resp.text)
         except Exception as exc:
             logger.warning("RailRadar fallback lookup failed for %s: %s", train_no, exc)
             return None

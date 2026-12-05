@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
+from zoneinfo import ZoneInfo
 
 from telegram import Bot
 
@@ -20,6 +21,26 @@ from app.priority_queue import PriorityScheduler
 logger = logging.getLogger(__name__)
 
 NotifyCallback = Callable[[Tracker, ChartCheckResult], Awaitable[None]]
+
+
+def is_tracker_expired(tracker: Tracker, now: datetime, tz_name: str) -> bool:
+    """Return True once a tracker is well past its journey date and active for >= 36h."""
+    if tracker.created_at is None:
+        return False
+    now_utc = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
+    created_utc = (
+        tracker.created_at
+        if tracker.created_at.tzinfo
+        else tracker.created_at.replace(tzinfo=timezone.utc)
+    )
+    if (now_utc - created_utc) < timedelta(hours=36):
+        return False
+    try:
+        journey_day = date.fromisoformat(tracker.journey_date)
+    except ValueError:
+        return False
+    local_today = now_utc.astimezone(ZoneInfo(tz_name)).date()
+    return local_today >= (journey_day + timedelta(days=2))
 
 
 def format_chart_prepared_notification(
@@ -125,6 +146,32 @@ class ChartPollingWorker:
             return False
 
         tracker = pick.tracker
+        if is_tracker_expired(tracker, now, self.settings.app_timezone):
+            await asyncio.to_thread(
+                self.db.mark_completed,
+                tracker.id,
+                message="Expired: journey date has passed",
+            )
+            if self.bot is not None:
+                try:
+                    await self.bot.send_message(
+                        chat_id=tracker.chat_id,
+                        text=(
+                            "⏹ <b>Tracker Expired</b>\n\n"
+                            f"<b>Train:</b> <code>{html.escape(tracker.train_no)}</code> — "
+                            f"{html.escape(tracker.train_name)}\n"
+                            f"<b>Journey Date:</b> <code>{html.escape(tracker.journey_date)}</code>\n"
+                            f"<b>Station:</b> {html.escape(tracker.station_name)} "
+                            f"(<code>{html.escape(tracker.station_code)}</code>)\n\n"
+                            "Monitoring stopped automatically because the journey date has passed."
+                        ),
+                        parse_mode="HTML",
+                    )
+                except Exception as exc:
+                    logger.debug("Failed to send expiry notice for tracker #%d: %s", tracker.id, exc)
+            logger.info("Tracker #%d auto-expired after journey date %s.", tracker.id, tracker.journey_date)
+            return True
+
         logger.info(
             "Polling [%s] tracker #%d (%s %s @ %s)",
             pick.slot_type,

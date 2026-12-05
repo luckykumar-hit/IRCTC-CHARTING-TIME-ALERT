@@ -42,7 +42,6 @@ class Settings:
     proxies: list[str] = field(default_factory=list)
 
     irctc_dev_api_key: str = ""
-    railradar_api_key: str = ""
     log_level: str = "INFO"
 
     @classmethod
@@ -77,6 +76,5 @@ class Settings:
             ).rstrip("/"),
             proxies=_parse_proxies(os.getenv("IRCTC_PROXY_URL", "")),
             irctc_dev_api_key=os.getenv("IRCTC_DEV_API_KEY", "").strip(),
-            railradar_api_key=os.getenv("RAILRADAR_API_KEY", "").strip(),
             log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),
         )

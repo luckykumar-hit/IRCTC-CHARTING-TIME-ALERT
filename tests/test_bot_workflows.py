@@ -461,3 +461,41 @@ async def test_background_worker_yields_to_interactive_ui(tmp_path):
 
     await client.close()
     db.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_auto_expires_stale_tracker(tmp_path):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    db = TrackerDatabase(tmp_path / "expire.db")
+    settings = Settings(telegram_bot_token="x", sqlite_db_path=tmp_path / "expire.db")
+    irctc = FakeIRCTCClient(prepared=False)
+    fake_bot = SimpleNamespace(send_message=AsyncMock())
+
+    trk = db.upsert_tracker(
+        chat_id=999,
+        user_id=999,
+        train_no="12951",
+        train_name="NDLS TEJAS RAJ",
+        journey_date="2026-11-29",
+        station_code="MMCT",
+        station_name="Mumbai Central",
+    )
+    # Simulate a tracker created well before the journey date
+    assert trk.created_at is not None
+    future_now = datetime(2026, 12, 5, 12, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+    if (future_now - trk.created_at) < timedelta(hours=36):
+        future_now = trk.created_at + timedelta(days=3)
+
+    worker = ChartPollingWorker(settings=settings, db=db, irctc_client=irctc, bot=fake_bot)
+    did_poll = await worker.run_once(now=future_now)
+    assert did_poll is True
+    assert irctc.interactive_calls == []  # did not waste an IRCTC request
+    assert db.list_active_trackers() == []
+    updated = db.get_tracker(trk.id)
+    assert updated is not None
+    assert updated.status == TrackerStatus.COMPLETED
+    assert "Expired" in (updated.last_status_message or "")
+    assert fake_bot.send_message.await_count == 1
+    db.close()

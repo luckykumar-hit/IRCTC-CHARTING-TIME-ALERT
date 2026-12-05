@@ -17,7 +17,7 @@ from app.models import ChartCheckResult
 
 logger = logging.getLogger(__name__)
 
-_BROWSER_PROFILES = ("chrome", "chrome124", "chrome120", "safari17_0")
+_BROWSER_PROFILES = ("chrome124", "chrome120", "chrome", "safari17_0")
 
 _USER_AGENTS = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -203,7 +203,7 @@ class _SessionLane:
     def _current_profile(self) -> str:
         return _BROWSER_PROFILES[self.profile_idx % len(_BROWSER_PROFILES)]
 
-    async def reset(self) -> None:
+    async def _reset_unlocked(self) -> None:
         if self.session is not None:
             try:
                 await self.session.close()
@@ -213,39 +213,80 @@ class _SessionLane:
         self.warmed_at = 0.0
         self.profile_idx += 1
 
-    async def ensure_session(
+    async def reset(self) -> None:
+        async with self.lock:
+            await self._reset_unlocked()
+
+    async def _ensure_session_unlocked(
         self, charts_home_url: str, *, force_warmup: bool = False, timeout: float
     ) -> cffi_requests.AsyncSession:
-        async with self.lock:
-            now = time.monotonic()
-            if self.session is None:
-                proxy = self._next_proxy()
-                proxies = {"http": proxy, "https": proxy} if proxy else None
-                self.session = cffi_requests.AsyncSession(
-                    impersonate=self._current_profile(),
-                    proxies=proxies,
-                )
-                self.warmed_at = 0.0
+        now = time.monotonic()
+        if self.session is None:
+            proxy = self._next_proxy()
+            proxies = {"http": proxy, "https": proxy} if proxy else None
+            self.session = cffi_requests.AsyncSession(
+                impersonate=self._current_profile(),
+                proxies=proxies,
+            )
+            self.warmed_at = 0.0
 
-            stale = (now - self.warmed_at) > self.settings.session_warmup_ttl_seconds
-            if force_warmup or self.warmed_at == 0.0 or stale:
+        stale = (now - self.warmed_at) > self.settings.session_warmup_ttl_seconds
+        if force_warmup or self.warmed_at == 0.0 or stale:
+            try:
+                await self.session.get(
+                    charts_home_url,
+                    headers={
+                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                        "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
+                    },
+                    timeout=timeout,
+                )
+                self.warmed_at = time.monotonic()
+            except Exception as exc:
+                logger.debug("IRCTC session warmup note: %s", exc)
+        return self.session
+
+    async def post_json(
+        self,
+        *,
+        charts_home_url: str,
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        force_warmup: bool,
+        timeout: float,
+    ) -> tuple[int, Any]:
+        """Serialize warmup, POST, and session rotation within this lane."""
+        async with self.lock:
+            try:
+                session = await self._ensure_session_unlocked(
+                    charts_home_url, force_warmup=force_warmup, timeout=timeout
+                )
+                resp = await session.post(
+                    url,
+                    json=payload,
+                    headers=headers,
+                    timeout=timeout,
+                )
+                if resp.status_code in (403, 429, 502, 503, 504):
+                    await self._reset_unlocked()
+                    return resp.status_code, None
+                if resp.status_code != 200:
+                    return resp.status_code, None
                 try:
-                    await self.session.get(
-                        charts_home_url,
-                        headers={
-                            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                            "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
-                        },
-                        timeout=timeout,
-                    )
-                    self.warmed_at = time.monotonic()
+                    return 200, resp.json()
                 except Exception as exc:
-                    logger.debug("IRCTC session warmup note: %s", exc)
-            return self.session
+                    await self._reset_unlocked()
+                    raise ValueError(f"IRCTC returned non-JSON response: {exc}") from exc
+            except ValueError:
+                raise
+            except Exception:
+                await self._reset_unlocked()
+                raise
 
     async def close(self) -> None:
         async with self.lock:
-            await self.reset()
+            await self._reset_unlocked()
 
 
 class IRCTCChartClient:
@@ -331,11 +372,11 @@ class IRCTCChartClient:
 
         lane = self._ui_lane if interactive else self._bg_lane
         timeout = (
-            min(10.0, self.settings.http_timeout_seconds)
+            min(15.0, max(10.0, self.settings.http_timeout_seconds))
             if interactive
             else self.settings.http_timeout_seconds
         )
-        attempts = 2 if interactive else (self.settings.max_retries + 1)
+        attempts = 3 if interactive else (self.settings.max_retries + 1)
         last_err: str = "IRCTC request failed."
 
         for attempt in range(attempts):
@@ -343,23 +384,20 @@ class IRCTCChartClient:
                 last_err = "Background check yielded to interactive UI priority."
                 break
             try:
-                session = await lane.ensure_session(
-                    self._charts_home_url,
+                status_code, data = await lane.post_json(
+                    charts_home_url=self._charts_home_url,
+                    url=self._composition_url,
+                    payload=payload,
+                    headers=headers,
                     force_warmup=(attempt > 0),
                     timeout=timeout,
                 )
-                resp = await session.post(
-                    self._composition_url,
-                    json=payload,
-                    headers=headers,
-                    timeout=timeout,
-                )
 
-                if resp.status_code in (403, 429, 502, 503, 504):
-                    last_err = f"IRCTC returned HTTP {resp.status_code}"
+                if status_code in (403, 429, 502, 503, 504):
+                    last_err = f"IRCTC returned HTTP {status_code}"
                     logger.warning(
                         "IRCTC %s [%s] for %s/%s/%s (attempt %d/%d)",
-                        resp.status_code,
+                        status_code,
                         "UI" if interactive else "BG",
                         train_no,
                         journey_date,
@@ -367,18 +405,16 @@ class IRCTCChartClient:
                         attempt + 1,
                         attempts,
                     )
-                    await lane.reset()
                     if (
-                        resp.status_code == 403
+                        status_code == 403
                         and self.settings.irctc_dev_api_key
                         and not self.settings.proxies
                     ):
                         # Datacenter IP blocked directly without proxies: switch straight to irctc.dev
                         break
-                elif resp.status_code != 200:
-                    last_err = f"IRCTC returned HTTP {resp.status_code}"
+                elif status_code != 200:
+                    last_err = f"IRCTC returned HTTP {status_code}"
                 else:
-                    data = resp.json()
                     return parse_irctc_composition_response(
                         train_no, journey_date, station_code.upper(), data
                     )
@@ -394,7 +430,6 @@ class IRCTCChartClient:
                     attempts,
                     exc,
                 )
-                await lane.reset()
 
             if attempt + 1 < attempts:
                 if interactive:

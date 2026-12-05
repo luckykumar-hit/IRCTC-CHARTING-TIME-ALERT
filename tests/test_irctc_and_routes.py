@@ -1,7 +1,11 @@
 """Unit tests for IRCTC payload parsing and eRail route parsing."""
 
 from app.irctc_client import parse_irctc_composition_response, parse_irctc_dev_response
-from app.route_service import parse_erail_route_stations, parse_erail_train_summary
+from app.route_service import (
+    parse_erail_route_stations,
+    parse_erail_train_summary,
+    parse_railradar_route_html,
+)
 
 
 def test_parse_irctc_prepared_payload():
@@ -102,3 +106,81 @@ def test_parse_irctc_dev_prepared_and_unprepared():
     res2 = parse_irctc_dev_response("12557", "2026-10-25", "GKP", unprepared_payload)
     assert res2.is_prepared is False
     assert res2.status_code == "NOT_PREPARED"
+
+
+def test_parse_railradar_rsc_html_filters_halts_and_parses_legacy():
+    rsc_html = (
+        '<script>self.__next_f.push([1,"data:{\\"trainName\\":\\"NDLS TEJAS RAJ\\",'
+        '\\"route\\":[{\\"sequence\\":1,\\"station\\":{\\"code\\":\\"MMCT\\",\\"name\\":\\"Mumbai Central\\"},'
+        '\\"isHalt\\":true,\\"departure\\":\\"17:00\\",\\"departureDay\\":1},'
+        '{\\"sequence\\":2,\\"station\\":{\\"code\\":\\"MX\\",\\"name\\":\\"Mahalakshmi\\"},'
+        '\\"isHalt\\":false},'
+        '{\\"sequence\\":3,\\"station\\":{\\"code\\":\\"NDLS\\",\\"name\\":\\"New Delhi\\"},'
+        '\\"isHalt\\":true,\\"arrival\\":\\"08:32\\",\\"arrivalDay\\":2,\\"haltMinutes\\":0}]}"]);</script>'
+    )
+    route = parse_railradar_route_html("12951", rsc_html)
+    assert route is not None
+    assert route.train_name == "NDLS TEJAS RAJ"
+    assert [s.code for s in route.stations] == ["MMCT", "NDLS"]
+    assert route.stations[0].departure == "17:00"
+    assert route.stations[1].arrival == "08:32"
+    assert route.stations[1].day == 2
+
+    legacy_html = (
+        '{"trainName":"TEST EXP","stops":['
+        '{"stationCode":"HWH","stationName":"Howrah Jn"},'
+        '{"stationCode":"NDLS","stationName":"New Delhi"}]}'
+    )
+    legacy_route = parse_railradar_route_html("12301", legacy_html)
+    assert legacy_route is not None
+    assert [s.code for s in legacy_route.stations] == ["HWH", "NDLS"]
+
+
+async def test_irctc_client_retries_non_json_and_recovers(monkeypatch):
+    from app.config import Settings
+    from app.irctc_client import IRCTCChartClient
+
+    class FakeResp:
+        def __init__(self, status_code: int, json_data=None, json_exc: Exception | None = None):
+            self.status_code = status_code
+            self._json_data = json_data
+            self._json_exc = json_exc
+
+        def json(self):
+            if self._json_exc is not None:
+                raise self._json_exc
+            return self._json_data
+
+    call_count = 0
+
+    class FakeAsyncSession:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        async def get(self, url, **kwargs):
+            return FakeResp(200, {})
+
+        async def post(self, url, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                return FakeResp(200, json_exc=ValueError("<html>blocked</html>"))
+            return FakeResp(
+                200,
+                json_data={
+                    "trainNo": "12951",
+                    "trainName": "NDLS TEJAS RAJ",
+                    "chartOneDate": "2026-12-05 07:00:46",
+                    "cdd": [{"coachName": "A1", "vacantBerths": 2}],
+                },
+            )
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr("app.irctc_client.cffi_requests.AsyncSession", FakeAsyncSession)
+    client = IRCTCChartClient(Settings(telegram_bot_token="x"))
+    res = await client.check_chart_status("12951", "2026-12-05", "MMCT", interactive=True)
+    assert res.is_prepared is True
+    assert call_count == 2
+    await client.close()

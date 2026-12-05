@@ -295,9 +295,7 @@ async def _show_chart_time_station(
     markup = chart_time_platforms_keyboard(include_alert_actions=False)
     cb_query = getattr(update, "callback_query", None)
     if edit_message and cb_query:
-        await cb_query.edit_message_text(
-            text=text, parse_mode="HTML", reply_markup=markup
-        )
+        await _safe_edit(cb_query, text=text, parse_mode="HTML", reply_markup=markup)
     elif cb_query and cb_query.message:
         await cb_query.message.reply_text(
             text=text, parse_mode="HTML", reply_markup=markup
@@ -470,7 +468,10 @@ async def handle_callback_query(
     query = update.callback_query
     if query is None:
         return
-    await query.answer()
+    try:
+        await query.answer()
+    except BadRequest:
+        pass
 
     data = query.data or ""
     deps = _deps(context)
@@ -500,7 +501,7 @@ async def handle_callback_query(
         context.user_data.pop("awaiting_train_no", None)
         context.user_data.pop("draft", None)
         _wake_worker(context)
-        await query.edit_message_text("Cancelled. Use the menu buttons below anytime.")
+        await _safe_edit(query, "Cancelled. Use the menu buttons below anytime.")
         return
 
     # --- Tracking Management actions (Pause / Resume / Delete) ---
@@ -527,7 +528,8 @@ async def handle_callback_query(
     # --- Alerts Draft Flow ---
     draft: dict[str, Any] | None = context.user_data.get("draft")
     if not draft:
-        await query.edit_message_text(
+        await _safe_edit(
+            query,
             "Session expired. Tap <b>Alerts</b> from the menu to start a new check.",
             parse_mode="HTML",
         )
@@ -536,7 +538,8 @@ async def handle_callback_query(
     stations = _deserialize_stations(draft.get("stations", []))
 
     if data == "flow:back_date":
-        await query.edit_message_text(
+        await _safe_edit(
+            query,
             f"🚆 <b>{html.escape(draft['train_no'])} — {html.escape(draft['train_name'])}</b>\n\n"
             "📅 Select your <b>Journey Date</b>:",
             parse_mode="HTML",
@@ -547,7 +550,8 @@ async def handle_callback_query(
     if data.startswith("date:"):
         journey_date = data.split(":", 1)[1]
         draft["journey_date"] = journey_date
-        await query.edit_message_text(
+        await _safe_edit(
+            query,
             f"🚆 <b>{html.escape(draft['train_no'])} — {html.escape(draft['train_name'])}</b>\n"
             f"📅 <b>Journey Date:</b> <code>{html.escape(journey_date)}</code>\n\n"
             "📍 Select your <b>Boarding Station</b>:",
@@ -558,7 +562,8 @@ async def handle_callback_query(
 
     if data.startswith("stnp:"):
         page = int(data.split(":", 1)[1])
-        await query.edit_message_text(
+        await _safe_edit(
+            query,
             f"🚆 <b>{html.escape(draft['train_no'])} — {html.escape(draft['train_name'])}</b>\n"
             f"📅 <b>Journey Date:</b> <code>{html.escape(draft['journey_date'] or '')}</code>\n\n"
             "📍 Select your <b>Boarding Station</b>:",
@@ -582,7 +587,8 @@ async def handle_callback_query(
         return
 
     if data == "alert:open":
-        await query.edit_message_text(
+        await _safe_edit(
+            query,
             f"🔔 <b>Add to Alert</b>\n\n"
             f"🚆 <b>{html.escape(draft['train_no'])} — {html.escape(draft['train_name'])}</b>\n"
             f"📅 <b>Date:</b> <code>{html.escape(draft['journey_date'])}</code>\n"
@@ -598,7 +604,8 @@ async def handle_callback_query(
         journey_date = draft.get("journey_date")
         if not journey_date:
             return
-        await query.edit_message_text(
+        await _safe_edit(
+            query,
             f"📅 <b>Select Chart Preparation Date</b>\n\n"
             f"🚆 <b>{html.escape(draft['train_no'])}</b> | "
             f"📍 <code>{html.escape(draft['station_code'])}</code>\n"
@@ -616,7 +623,8 @@ async def handle_callback_query(
     if data.startswith("cdate:"):
         chart_date = data.split(":", 1)[1]
         draft["chart_date"] = chart_date
-        await query.edit_message_text(
+        await _safe_edit(
+            query,
             f"⏰ <b>Select Expected Charting Time</b>\n\n"
             f"🚆 <b>{html.escape(draft['train_no'])}</b> | "
             f"📍 <code>{html.escape(draft['station_code'])}</code>\n"
@@ -629,7 +637,8 @@ async def handle_callback_query(
         return
 
     if data == "alert:find_chart_time":
-        await query.edit_message_text(
+        await _safe_edit(
+            query,
             f"🕒 <b>Find Chart Time &amp; Station</b>\n\n"
             f"🚆 <b>{html.escape(draft['train_no'])} — {html.escape(draft['train_name'])}</b>\n"
             f"📍 <b>Station:</b> {html.escape(draft['station_name'])} "
@@ -698,7 +707,8 @@ async def handle_callback_query(
         )
         context.user_data.pop("draft", None)
         _wake_worker(context)
-        await query.edit_message_text(
+        await _safe_edit(
+            query,
             f"✅ <b>Alert Saved!</b>\n\n"
             f"🚆 <b>Train:</b> <code>{html.escape(tracker.train_no)}</code> — {html.escape(tracker.train_name)}\n"
             f"📅 <b>Date:</b> <code>{html.escape(tracker.journey_date)}</code>\n"
