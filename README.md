@@ -19,9 +19,15 @@ Automated Indian Railways (IRCTC) train reservation chart preparation monitor an
 
 ---
 
-## 1. Run Locally on Your Laptop
+## 1. One-Click Start on macOS (Lightweight)
 
-### Quick Start (Foreground)
+Double-click **`Start IRCTC Bot.command`** in Finder:
+- Creates an isolated `.venv` inside the folder on first run (no global Python changes).
+- Prompts you right in Terminal for `TELEGRAM_BOT_TOKEN` if `.env` is not configured yet.
+- Runs at low CPU priority (`nice -n 10`) with `PYTHONDONTWRITEBYTECODE=1`; close the window or press `Ctrl+C` anytime to stop cleanly.
+- To store alert data **outside your laptop** (zero local DB storage), set `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` in `.env`.
+
+### Manual Start / Background Scripts
 ```bash
 # If dependencies are not already installed:
 python3 -m venv .venv
